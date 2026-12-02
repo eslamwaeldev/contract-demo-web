@@ -1,0 +1,74 @@
+# Demo only: one-time setup of the frontend repo. Run it from the Actions tab
+# after the backend's "Demo setup" has committed openapi.json.
+#   - creates package-lock.json
+#   - copies the backend contract and generates the types
+#   - creates the labels the backend's issues use
+name: Bootstrap (demo setup)
+
+on:
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  bootstrap:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: dev
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+
+      - name: Install dependencies (creates package-lock.json)
+        run: npm install --no-audit --no-fund
+
+      - name: Fetch the backend contract
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.BACKEND_REPO }}
+          ref: dev
+          token: ${{ secrets.CONTRACT_BOT_TOKEN }}
+          path: .backend
+          sparse-checkout: openapi.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Copy the contract, generate types, type-check
+        run: |
+          cp .backend/openapi.json contract/openapi.json
+          rm -rf .backend
+          npm run gen:api
+          npm run typecheck || echo "::warning::The demo app doesn't type-check yet. Fix this before the demo, or every backend PR will report 'frontend dev already failing'."
+
+      - name: Create labels
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mk() { gh label create "$1" --color "$2" --description "$3" --force; }
+          mk "api-contract"               "5319e7" "Created by the backend API contract check"
+          mk "api-impact:breaks-frontend" "d73a4a" "Frontend dev no longer type-checks against the backend change"
+          mk "api-impact:breaking"        "fbca04" "Breaking API change, frontend still compiles"
+          mk "api-impact:additive"        "0e8a16" "Non-breaking API change"
+          mk "api-impact:unknown"         "bfbfbf" "The check couldn't run"
+          mk "backend:open"               "c5def5" "Backend PR still open"
+          mk "backend:merged"             "1d76db" "Backend PR merged: action required"
+          mk "backend:abandoned"          "ededed" "Backend PR closed without merging"
+          mk "contract-stale"             "e99695" "Backend's committed openapi.json was out of date"
+          mk "api-contract:false-alarm"   "f9d0c4" "Impact label was wrong (frontend triage)"
+
+      - name: Commit the lockfile, contract and generated types
+        run: |
+          git config user.name "contract-demo-bot"
+          git config user.email "contract-demo-bot@users.noreply.github.com"
+          git add package-lock.json contract/openapi.json src/lib/api/schema.d.ts
+          if git diff --cached --quiet; then
+            echo "Nothing to commit."
+          else
+            git commit -m "chore: bootstrap contract, types and lockfile"
+            git push origin HEAD:dev
+          fi

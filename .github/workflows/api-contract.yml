@@ -1,0 +1,71 @@
+# Stage 1: advisory frontend contract checks. Nothing here blocks a merge.
+#
+# Needs (repo settings):
+#   variable BACKEND_REPO        = <owner>/<backend repo>
+#   secret   CONTRACT_BOT_TOKEN  = fine-grained token: Contents read on the backend repo
+
+name: API contract (frontend, advisory)
+
+on:
+  pull_request:
+    branches: [dev]
+
+env:
+  BACKEND_REPO: ${{ vars.BACKEND_REPO }}
+  ENFORCE_TYPES_DRIFT: ${{ vars.ENFORCE_TYPES_DRIFT || 'false' }}
+
+jobs:
+  typecheck:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - run: npm ci --no-audit --no-fund
+
+      - name: Generated types match the contract
+        run: |
+          npm run gen:api
+          if ! git diff --quiet -- src/lib/api/schema.d.ts; then
+            if [ "$ENFORCE_TYPES_DRIFT" = "true" ]; then
+              echo "::error::schema.d.ts is stale or hand-edited. Run 'npm run gen:api' and commit."
+              exit 1
+            fi
+            echo "::warning::schema.d.ts is stale or hand-edited. Run 'npm run gen:api' and commit."
+            git checkout -- src/lib/api/schema.d.ts
+          fi
+
+      - name: Type-check against the committed contract (advisory in Stage 1)
+        run: npm run typecheck || echo "::warning::typecheck failed against the committed contract."
+
+      - name: Fetch backend dev openapi.json
+        id: backend
+        continue-on-error: true
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.BACKEND_REPO }}
+          ref: dev
+          token: ${{ secrets.CONTRACT_BOT_TOKEN }}
+          path: .backend
+          sparse-checkout: openapi.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Type-check against backend dev's live contract (warning only)
+        if: steps.backend.outcome == 'success'
+        run: |
+          if cmp -s .backend/openapi.json contract/openapi.json; then
+            echo "Contract matches backend dev."
+            exit 0
+          fi
+          echo "::warning::contract/openapi.json is behind backend dev. Run 'npm run sync:contract'."
+          cp .backend/openapi.json contract/openapi.json
+          npm run gen:api
+          npm run typecheck || echo "::warning::This PR does not compile against backend dev's current API."
+          git checkout -- contract/openapi.json src/lib/api/schema.d.ts
