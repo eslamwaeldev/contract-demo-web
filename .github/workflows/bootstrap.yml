@@ -16,11 +16,22 @@ jobs:
   bootstrap:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           ref: dev
 
-      - uses: actions/setup-node@v4
+      - name: Check that dev has the demo code
+        run: |
+          missing=""
+          for f in package.json .nvmrc src/lib/api/client.ts contract/README.md; do
+            [ -f "$f" ] || missing="$missing $f"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::The dev branch is missing:$missing. Push the demo code to dev (or recreate dev from the branch that has it), then re-run."
+            exit 1
+          fi
+
+      - uses: actions/setup-node@v6
         with:
           node-version-file: .nvmrc
 
@@ -28,7 +39,7 @@ jobs:
         run: npm install --no-audit --no-fund
 
       - name: Fetch the backend contract
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
           repository: ${{ vars.BACKEND_REPO }}
           ref: dev

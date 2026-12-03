@@ -1,0 +1,51 @@
+# Check 1: do the committed generated types match the committed contract?
+# Regenerates src/lib/api/schema.d.ts from contract/openapi.json and compares.
+# Called by api-contract.yml. Uploads artifact "fe-contract-drift" (the diff) when they differ.
+name: "Contract: generated types drift"
+
+on:
+  workflow_call:
+    outputs:
+      drift:
+        description: "'true' if schema.d.ts is stale or hand-edited"
+        value: ${{ jobs.drift.outputs.drift }}
+
+jobs:
+  drift:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      drift: ${{ steps.check.outputs.drift }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Regenerate the types and compare
+        id: check
+        run: |
+          mkdir -p "$RUNNER_TEMP/fe"
+          npm run --silent gen:api
+          if git diff --quiet -- src/lib/api/schema.d.ts; then
+            echo "Generated types match the contract."
+            echo "drift=false" >> "$GITHUB_OUTPUT"
+          else
+            git diff -- src/lib/api/schema.d.ts > "$RUNNER_TEMP/fe/types_drift.diff"
+            echo "::warning::schema.d.ts is stale or hand-edited. Run 'npm run gen:api' and commit."
+            echo "drift=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: fe-contract-drift
+          path: ${{ runner.temp }}/fe/types_drift.diff
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true

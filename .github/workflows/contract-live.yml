@@ -1,0 +1,115 @@
+# Check 3: does this PR still compile against backend dev's *current* contract?
+# Fetches openapi.json from backend dev. If it differs from contract/openapi.json,
+# swaps it in, regenerates the types and type-checks.
+# Called by api-contract.yml. Uploads artifact "fe-contract-live" (tsc output) when it ran.
+name: "Contract: type-check, backend dev contract"
+
+on:
+  workflow_call:
+    inputs:
+      backend-repo:
+        description: "<owner>/<name> of the backend repo"
+        type: string
+        required: true
+      backend-branch:
+        type: string
+        default: "dev"
+    secrets:
+      CONTRACT_BOT_TOKEN:
+        description: "Token with Contents read on the backend repo"
+        required: false
+    outputs:
+      fetched:
+        description: "'true' if backend dev's openapi.json could be fetched"
+        value: ${{ jobs.live.outputs.fetched }}
+      reason:
+        description: "Why it couldn't be fetched, if fetched is not 'true'"
+        value: ${{ jobs.live.outputs.reason }}
+      behind:
+        description: "'true' if contract/openapi.json differs from backend dev's"
+        value: ${{ jobs.live.outputs.behind }}
+      code:
+        description: "Exit code of gen:api + typecheck against backend dev's contract (only when behind)"
+        value: ${{ jobs.live.outputs.code }}
+
+jobs:
+  live:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      fetched: ${{ steps.compare.outputs.fetched }}
+      reason: ${{ steps.compare.outputs.reason }}
+      behind: ${{ steps.compare.outputs.behind }}
+      code: ${{ steps.tsc.outputs.code }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Fetch backend dev openapi.json
+        id: backend
+        if: inputs.backend-repo != ''
+        continue-on-error: true
+        uses: actions/checkout@v6
+        with:
+          repository: ${{ inputs.backend-repo }}
+          ref: ${{ inputs.backend-branch }}
+          token: ${{ secrets.CONTRACT_BOT_TOKEN }}
+          path: .backend
+          sparse-checkout: openapi.json
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Compare with the committed contract
+        id: compare
+        env:
+          BACKEND_REPO: ${{ inputs.backend-repo }}
+          BACKEND_BRANCH: ${{ inputs.backend-branch }}
+          FETCH: ${{ steps.backend.outcome }}
+        run: |
+          if [ -z "$BACKEND_REPO" ]; then
+            echo "fetched=false" >> "$GITHUB_OUTPUT"
+            echo "reason=the BACKEND_REPO variable isn't set" >> "$GITHUB_OUTPUT"
+          elif [ "$FETCH" != "success" ] || [ ! -f .backend/openapi.json ]; then
+            echo "fetched=false" >> "$GITHUB_OUTPUT"
+            echo "reason=could not fetch openapi.json from ${BACKEND_REPO}@${BACKEND_BRANCH}" >> "$GITHUB_OUTPUT"
+          elif cmp -s .backend/openapi.json contract/openapi.json; then
+            echo "Contract matches backend dev."
+            echo "fetched=true" >> "$GITHUB_OUTPUT"
+            echo "behind=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "::warning::contract/openapi.json is behind backend dev. Run 'npm run sync:contract'."
+            echo "fetched=true" >> "$GITHUB_OUTPUT"
+            echo "behind=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/setup-node@v6
+        if: steps.compare.outputs.behind == 'true'
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        if: steps.compare.outputs.behind == 'true'
+        run: npm ci --no-audit --no-fund
+
+      - name: Type-check against backend dev's contract
+        id: tsc
+        if: steps.compare.outputs.behind == 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/fe"
+          cp .backend/openapi.json contract/openapi.json
+          set +e
+          (npm run --silent gen:api && npm run --silent typecheck) > "$RUNNER_TEMP/fe/tsc_live.txt" 2>&1
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/fe/tsc_live.txt"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v6
+        if: steps.compare.outputs.behind == 'true'
+        with:
+          name: fe-contract-live
+          path: ${{ runner.temp }}/fe/tsc_live.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true

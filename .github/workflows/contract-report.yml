@@ -1,0 +1,166 @@
+# Reporter: turns the three frontend check results into one PR comment with GitHub banners.
+# Posts only when something needs attention, and updates an earlier comment back to green.
+# Always writes the same text to the run's job summary.
+# Called by api-contract.yml. Never blocks a merge unless enforce-types-drift is 'true'.
+name: "Contract: frontend report"
+
+on:
+  workflow_call:
+    inputs:
+      enforce-types-drift:
+        type: string
+        default: "false"
+      drift:
+        type: string
+        default: ""
+      drift_result:
+        description: "Job result of contract-types-drift"
+        type: string
+        default: ""
+      typecheck_code:
+        type: string
+        default: ""
+      typecheck_result:
+        description: "Job result of contract-typecheck"
+        type: string
+        default: ""
+      live_fetched:
+        type: string
+        default: ""
+      live_reason:
+        type: string
+        default: ""
+      live_behind:
+        type: string
+        default: ""
+      live_code:
+        type: string
+        default: ""
+      live_result:
+        description: "Job result of contract-live"
+        type: string
+        default: ""
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Collect the check outputs
+        continue-on-error: true
+        uses: actions/download-artifact@v7
+        with:
+          pattern: fe-contract-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/fe
+
+      - name: Write the PR comment
+        uses: actions/github-script@v8
+        env:
+          ENFORCE: ${{ inputs.enforce-types-drift }}
+          DRIFT: ${{ inputs.drift }}
+          DRIFT_RESULT: ${{ inputs.drift_result }}
+          TSC_CODE: ${{ inputs.typecheck_code }}
+          TSC_RESULT: ${{ inputs.typecheck_result }}
+          LIVE_FETCHED: ${{ inputs.live_fetched }}
+          LIVE_REASON: ${{ inputs.live_reason }}
+          LIVE_BEHIND: ${{ inputs.live_behind }}
+          LIVE_CODE: ${{ inputs.live_code }}
+          LIVE_RESULT: ${{ inputs.live_result }}
+        with:
+          script: |
+            const fs = require('fs');
+            const C = `${process.env.RUNNER_TEMP}/fe`;
+            const read = (f, max = 15000) => {
+              try {
+                const t = fs.readFileSync(`${C}/${f}`, 'utf8').trim();
+                if (!t) return '(empty)';
+                return t.length > max ? `${t.slice(0, max)}\n... (truncated)` : t;
+              } catch { return '(not available)'; }
+            };
+            const fence = '```';
+            const details = (title, text, lang = '') =>
+              `<details><summary>${title}</summary>\n\n${fence}${lang}\n${text}\n${fence}\n</details>`;
+            // GitHub alert banner: > [!NOTE] / [!TIP] / [!IMPORTANT] / [!WARNING] / [!CAUTION]
+            const banner = (kind, text) =>
+              [`> [!${kind}]`, ...text.split('\n').map((l) => (l ? `> ${l}` : '>'))].join('\n');
+
+            const E = process.env;
+            const ran = (r) => r === 'success';
+            // level: 0 ok, 1 note, 2 couldn't check, 3 warning, 4 caution
+            const checks = [];
+
+            if (!ran(E.DRIFT_RESULT)) {
+              checks.push({ level: 2, line: "❔ Couldn't check the generated types: the job didn't complete." });
+            } else if (E.DRIFT === 'true') {
+              checks.push({ level: 3, line: '⚠️ `src/lib/api/schema.d.ts` is stale or hand-edited. Run `npm run gen:api` and commit it.',
+                            more: details('Generated types diff', read('types_drift.diff'), 'diff') });
+            } else {
+              checks.push({ level: 0, line: '✅ Generated types match `contract/openapi.json`.' });
+            }
+
+            if (!ran(E.TSC_RESULT)) {
+              checks.push({ level: 2, line: "❔ Couldn't run the type-check: the job didn't complete." });
+            } else if (E.TSC_CODE === '0') {
+              checks.push({ level: 0, line: '✅ **No frontend errors** against the committed contract.' });
+            } else {
+              checks.push({ level: 4, line: '❌ Type errors against the committed contract.',
+                            more: details('Type errors, committed contract', read('tsc_committed.txt')) });
+            }
+
+            if (!ran(E.LIVE_RESULT) || E.LIVE_FETCHED !== 'true') {
+              const why = ran(E.LIVE_RESULT) ? E.LIVE_REASON : "the job didn't complete";
+              checks.push({ level: 2, line: `❔ Couldn't compare with backend \`dev\`: ${why}.` });
+            } else if (E.LIVE_BEHIND !== 'true') {
+              checks.push({ level: 0, line: '✅ `contract/openapi.json` matches backend `dev`.' });
+            } else if (E.LIVE_CODE === '0') {
+              checks.push({ level: 1, line: '✅ **No frontend errors** against backend `dev`\'s current API. The contract is behind it, so run `npm run sync:contract` when convenient.' });
+            } else {
+              checks.push({ level: 3, line: '⚠️ This PR doesn\'t compile against backend `dev`\'s current API. The backend changed since `contract/openapi.json` was synced: run `npm run sync:contract` and fix the errors.',
+                            more: details('Type errors, backend dev contract', read('tsc_live.txt')) });
+            }
+
+            const worst = Math.max(...checks.map((c) => c.level));
+            const [kind, headline] = [
+              ['TIP', '**All contract checks pass.** No frontend errors.'],
+              ['TIP', '**No frontend errors.** One note below.'],
+              ['IMPORTANT', "**Some checks couldn't run.** See below."],
+              ['WARNING', '**Needs attention.** See the checks below.'],
+              ['CAUTION', "**Type errors.** This PR doesn't type-check against the committed contract."],
+            ][worst];
+            const advisory = E.ENFORCE === 'true'
+              ? 'Advisory check, except stale generated types, which block the merge because ENFORCE_TYPES_DRIFT is on.'
+              : 'Advisory check. It never blocks the merge.';
+            const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
+
+            const lines = ['<!-- api-contract-frontend -->', '## Frontend contract check', ''];
+            lines.push(banner('NOTE', advisory), '');
+            lines.push(banner(kind, headline), '');
+            lines.push(...checks.map((c) => `- ${c.line}`), '');
+            for (const c of checks) if (c.more) lines.push(c.more);
+            lines.push('', `<sub>[workflow run](${run})</sub>`);
+            const body = lines.join('\n');
+
+            await core.summary.addRaw(body).write();
+
+            // Comment only when something needs attention, or to turn an earlier comment green.
+            const comments = await github.paginate(github.rest.issues.listComments, {
+              ...context.repo, issue_number: context.payload.pull_request.number, per_page: 100,
+            });
+            const prev = comments.find((c) => (c.body || '').includes('<!-- api-contract-frontend -->'));
+            if (prev) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: prev.id, body });
+            } else if (worst > 0) {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: context.payload.pull_request.number, body });
+            } else {
+              core.info('All checks pass and there is no earlier comment, so no comment was posted.');
+            }
+
+      - name: Enforce the types-drift check (only when ENFORCE_TYPES_DRIFT=true)
+        if: inputs.enforce-types-drift == 'true' && inputs.drift == 'true'
+        run: |
+          echo "::error::schema.d.ts is stale or hand-edited (ENFORCE_TYPES_DRIFT is on). Run 'npm run gen:api' and commit."
+          exit 1

@@ -1,0 +1,48 @@
+# Check 2: does this PR type-check against the committed contract?
+# Generates the types from contract/openapi.json, then runs the typecheck script.
+# Called by api-contract.yml. Uploads artifact "fe-contract-typecheck" (tsc output).
+name: "Contract: type-check, committed contract"
+
+on:
+  workflow_call:
+    outputs:
+      code:
+        description: "Exit code of gen:api + typecheck ('0' = no errors)"
+        value: ${{ jobs.typecheck.outputs.code }}
+
+jobs:
+  typecheck:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      code: ${{ steps.tsc.outputs.code }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Type-check against the committed contract
+        id: tsc
+        run: |
+          mkdir -p "$RUNNER_TEMP/fe"
+          set +e
+          (npm run --silent gen:api && npm run --silent typecheck) > "$RUNNER_TEMP/fe/tsc_committed.txt" 2>&1
+          code=$?
+          set -e
+          cat "$RUNNER_TEMP/fe/tsc_committed.txt"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v6
+        with:
+          name: fe-contract-typecheck
+          path: ${{ runner.temp }}/fe/tsc_committed.txt
+          if-no-files-found: ignore
+          retention-days: 3
+          overwrite: true
